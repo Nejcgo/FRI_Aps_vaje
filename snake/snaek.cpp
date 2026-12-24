@@ -22,6 +22,9 @@ class OverflowStack;
 class Snake;
 class Apple;
 
+void extendSnake();
+void kill();
+
 termios tio, old;
 
 vector<Thing*> canvas;
@@ -44,13 +47,12 @@ enum Dir {
 
 void dontFuckUpMyTerminal(int i, void* a) {
     tcsetattr(0, 0, &old);
+    printf("\033[?25h");
 }
 
 void draw_char(int x, int y, char c) {
     x++, y++;
     printf("\033[%d;%dH%c", y, x, c);
-
-    cleanup.push_back({x, y});
 }
 
 void clean_canvas() {
@@ -69,7 +71,7 @@ class OverflowStack {
 
     OverflowStack(int n) {
         stack.resize(n);
-        last = 0;
+        last = -1;
         size = n;
     }
 
@@ -118,7 +120,7 @@ class Snake : public Thing {
     Snake(pair<int, int> pos, Dir dir, Snake* next) {
         this->pos = pos;
         this->dir = dir;
-        this->icon = 'O';
+        this->icon = next ? 'O' : '8';
         this->next = next;
     }
 
@@ -133,8 +135,16 @@ class Snake : public Thing {
             dir = next->dir;
         } else {
             int popped = inputBuffer.pop();
-            if (popped != -1) {
+            if (popped != -1 && abs(dir - popped) != 2) {
                 dir = (Dir)popped;
+            }
+
+            for (Thing* obj : canvas) {
+                if (obj == this)
+                    break;
+                if (obj->pos == pos) {
+                    kill();
+                }
             }
         }
     }
@@ -145,12 +155,15 @@ class Apple : public Thing {
     bool exists;
 
     Apple() {
-        exists = true;
+        exists = false;
+        icon = '4';
     }
 
     void act() override {
         if (exists) {
             if (pos == snakeHead->pos) {
+                extendSnake();
+                exists = false;
             }
         } else {
             int xx = rand() / (RAND_MAX / w);
@@ -163,8 +176,26 @@ class Apple : public Thing {
     }
 };
 
+void kill() {
+    exit(0);
+}
+
+void extendSnake() {
+    pair<int, int> pos = canvas[0]->pos;
+    Dir d = canvas[0]->dir;
+    if (d == Dir::right)
+        pos.first--;
+    else if (d == Dir::left)
+        pos.first++;
+    else if (d == Dir::down)
+        pos.second--;
+    else if (d == Dir::up)
+        pos.second++;
+    canvas.insert(canvas.begin(), new Snake(pos, canvas[0]->dir, (Snake*)canvas[0]));
+}
+
 int main() {
-    milliseconds frameTime = 100ms;
+    milliseconds frameTime = 50ms;
 
     printf("How big of a screen are we talking?\nwidth : ");
     cin >> w;
@@ -180,11 +211,16 @@ int main() {
 
     on_exit(*dontFuckUpMyTerminal, 0);
 
+    printf("\033[?25l");
+
     canvas.push_back(new Snake({w / 2, h / 2}, Dir::right, NULL));
     snakeHead = (Snake*)canvas[0];
 
-    canvas.push_back(new Snake({w / 2 - 1, h / 2}, Dir::right, snakeHead));
-    canvas.push_back(new Snake({w / 2 - 2, h / 2}, Dir::right, (Snake*)canvas[1]));
+    extendSnake();
+    extendSnake();
+
+    canvas.push_back(new Apple);
+    canvas.push_back(new Apple);
 
     for (int i = 0; i < w; i++) {
         for (int j = 0; j < h; j++) {
@@ -196,7 +232,8 @@ int main() {
     for (;; this_thread::sleep_for(frameTime)) {
         // What this guy press
         for (char c; read(0, &c, 1);) {
-            inputBuffer.put(keys[c]);
+            if (keys.count(c))
+                inputBuffer.put(keys[c]);
         }
 
         // step event
@@ -205,11 +242,11 @@ int main() {
         }
 
         // draw event
+        clean_canvas();
         for (Thing* obj : canvas) {
             obj->draw_self();
         }
         fflush(stdout);
-        clean_canvas();
     }
 
     return 0;
