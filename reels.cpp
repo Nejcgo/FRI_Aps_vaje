@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <algorithm>
 #include <random>
@@ -41,7 +42,7 @@ std::mutex g_queueLock;
 std::queue<Reel> g_reels;
 std::atomic<bool> g_running(true);
 std::vector<ReelSlot> g_slots;
-pid_t g_fetcherPid = -1;
+std::atomic<pid_t> g_fetcherPid{-1};
 
 void killSlot(int idx) {
     if (idx >= 0 && idx < (int)g_slots.size()) {
@@ -60,10 +61,10 @@ void killAllSlots() {
 }
 
 void killFetcher() {
-    if (g_fetcherPid > 0) {
-        kill(g_fetcherPid, SIGKILL);
-        waitpid(g_fetcherPid, nullptr, 0);
-        g_fetcherPid = -1;
+    pid_t pid = g_fetcherPid.exchange(-1);
+    if (pid > 0) {
+        kill(pid, SIGKILL);
+        waitpid(pid, nullptr, 0);
     }
 }
 
@@ -78,7 +79,113 @@ void sigHandler(int) {
 // Background Reel Fetcher Thread
 // -------------------------------------------------------------
 
-void backgroundFetcher() {
+bool parseReelJsonLine(const std::string& line, Reel& out) {
+    size_t i = 0;
+    const size_t n = line.size();
+    auto skipWs = [&]() {
+        while (i < n && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r' || line[i] == '\n')) {
+            ++i;
+        }
+    };
+    auto readString = [&](std::string& dst) -> bool {
+        if (i >= n || line[i] != '"') return false;
+        ++i;
+        dst.clear();
+        while (i < n) {
+            char c = line[i++];
+            if (c == '"') {
+                return true;
+            }
+            if (c == '\\') {
+                if (i >= n) return false;
+                char esc = line[i++];
+                switch (esc) {
+                    case '"': dst.push_back('"'); break;
+                    case '\\': dst.push_back('\\'); break;
+                    case '/': dst.push_back('/'); break;
+                    case 'n':
+                    case 'r':
+                    case 't':
+                    case 'b':
+                    case 'f':
+                        dst.push_back(' ');
+                        break;
+                    case 'u':
+                        dst.append("\\u");
+                        for (int k = 0; k < 4 && i < n; ++k) {
+                            dst.push_back(line[i++]);
+                        }
+                        break;
+                    default:
+                        dst.push_back(esc);
+                        break;
+                }
+            } else {
+                dst.push_back(c);
+            }
+        }
+        return false;
+    };
+
+    skipWs();
+    if (i >= n || line[i] != '{') return false;
+    ++i;
+
+    while (i < n) {
+        skipWs();
+        if (i >= n) break;
+        if (line[i] == '}') {
+            ++i;
+            break;
+        }
+        if (line[i] == ',') {
+            ++i;
+            continue;
+        }
+
+        std::string key;
+        if (!readString(key)) return false;
+        skipWs();
+        if (i >= n || line[i] != ':') return false;
+        ++i;
+        skipWs();
+        if (i >= n) return false;
+
+        if (line[i] == '"') {
+            std::string val;
+            if (!readString(val)) return false;
+            if (key == "url") out.url = std::move(val);
+            else if (key == "user") out.user = std::move(val);
+            else if (key == "code") out.code = std::move(val);
+            else if (key == "caption") out.caption = std::move(val);
+        } else if (line[i] == '{' || line[i] == '[') {
+            int depth = 0;
+            std::string scratch;
+            while (i < n) {
+                if (line[i] == '"') {
+                    if (!readString(scratch)) return false;
+                    continue;
+                }
+                if (line[i] == '{' || line[i] == '[') ++depth;
+                else if (line[i] == '}' || line[i] == ']') {
+                    --depth;
+                    if (depth == 0) {
+                        ++i;
+                        break;
+                    }
+                }
+                ++i;
+            }
+        } else {
+            while (i < n && line[i] != ',' && line[i] != '}') {
+                ++i;
+            }
+        }
+    }
+    return !out.url.empty();
+}
+
+void backgroundFetcher(int maxBuffer) {
     int pfd[2];
     if (pipe(pfd) != 0) return;
 
@@ -91,36 +198,40 @@ void backgroundFetcher() {
         _exit(1);
     }
 
-    g_fetcherPid = pid;
+    g_fetcherPid.store(pid);
     close(pfd[1]);
 
     FILE* stream = fdopen(pfd[0], "r");
-    if (!stream) return;
+    if (!stream) {
+        close(pfd[0]);
+        return;
+    }
 
-    char buffer[4096];
-    while (g_running && fgets(buffer, sizeof(buffer), stream)) {
-        std::string line(buffer);
-        auto getJsonField = [](const std::string& str, const std::string& key) -> std::string {
-            std::string token = "\"" + key + "\": \"";
-            size_t pos = str.find(token);
-            if (pos == std::string::npos) return "";
-            pos += token.length();
-            size_t end = str.find("\"", pos);
-            if (end == std::string::npos) return "";
-            return str.substr(pos, end - pos);
-        };
+    char* rawLine = nullptr;
+    size_t cap = 0;
+    while (g_running) {
+        while (g_running) {
+            {
+                std::lock_guard<std::mutex> lock(g_queueLock);
+                if (g_reels.size() < static_cast<size_t>(maxBuffer)) {
+                    break;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        if (!g_running) break;
 
+        ssize_t len = getline(&rawLine, &cap, stream);
+        if (len < 0) break;
+
+        std::string line(rawLine, static_cast<size_t>(len));
         Reel r;
-        r.url = getJsonField(line, "url");
-        r.user = getJsonField(line, "user");
-        r.code = getJsonField(line, "code");
-        r.caption = getJsonField(line, "caption");
-
-        if (!r.url.empty()) {
+        if (parseReelJsonLine(line, r)) {
             std::lock_guard<std::mutex> lock(g_queueLock);
-            g_reels.push(r);
+            g_reels.push(std::move(r));
         }
     }
+    free(rawLine);
     fclose(stream);
 }
 
@@ -523,11 +634,12 @@ int main(int argc, char* argv[]) {
     std::cout << "========================================================\n";
     std::cout << "[*] Starting background reel fetcher with Firefox cookies...\n";
 
-    std::thread fetcherThread(backgroundFetcher);
+    std::thread fetcherThread(backgroundFetcher, std::max(10, numReels * 2));
     fetcherThread.detach();
 
     if (SDL_Init(SDL_INIT_VIDEO) != 0) {
         std::cerr << "[!] SDL_Init failed: " << SDL_GetError() << "\n";
+        killFetcher();
         return 1;
     }
 
@@ -592,6 +704,7 @@ int main(int argc, char* argv[]) {
 
     if (!window) {
         std::cerr << "[!] Could not create SDL Window: " << SDL_GetError() << "\n";
+        killFetcher();
         SDL_Quit();
         return 1;
     }
